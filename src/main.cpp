@@ -32,9 +32,20 @@ static const char *OSC_DRIVE_ADDRESS = "/car/drive";
 static const char *OSC_HEARTBEAT_ADDRESS = "/car/heartbeat";
 static const uint32_t HEARTBEAT_TIMEOUT_MS = 250;
 
+// Soft start: whenever control (re)starts after the heartbeat was lost (or at
+// boot), motor output is scaled from 0 up to 100% over this window, so a
+// controller that is already sending when the chair comes up can't jerk it.
+static const uint32_t SOFT_START_MS = 5000;
+
 // Onboard status LED: on = connected to a saved network, blinking = serving
 // its own fallback AP / config portal, off = no connection at all.
 static const uint8_t LED_PIN = 2;
+
+// Active buzzer (HIGH = sounding). Beeps briefly when the heartbeat is lost,
+// and on "/car/beep <ms>" for the given duration (0 silences it).
+static const uint8_t BUZZER_PIN = 15;
+static const char *OSC_BEEP_ADDRESS = "/car/beep";
+static const uint32_t HEARTBEAT_LOST_BEEP_MS = 50;
 
 // Motor controller
 static const uint8_t PIN_LEFT_RPWM = 33;
@@ -58,6 +69,11 @@ WiFiUDP oscUdp;
 
 uint32_t lastHeartbeatMs = 0;
 bool heartbeatLost = true; // motors stay stopped until the first message
+uint32_t softStartBeginMs = 0;
+
+// Latest commanded values; applied (with soft-start scaling) from loop().
+float targetThrottle = 0.0f;
+float targetSteering = 0.0f;
 
 void setMotor(uint8_t channelIn1, uint8_t channelIn2, float speed)
 {
@@ -95,13 +111,58 @@ void applyDrive(float throttle, float steering)
   setMotor(PWM_CHANNEL_RIGHT_RPWM, PWM_CHANNEL_RIGHT_LPWM, right);
 }
 
+bool buzzerOn = false;
+uint32_t buzzerStartMs = 0;
+uint32_t buzzerDurationMs = 0;
+
+void beep(uint32_t durationMs)
+{
+  buzzerOn = durationMs > 0;
+  buzzerStartMs = millis();
+  buzzerDurationMs = durationMs;
+  digitalWrite(BUZZER_PIN, buzzerOn ? HIGH : LOW);
+}
+
+void updateBuzzer()
+{
+  if (buzzerOn && millis() - buzzerStartMs >= buzzerDurationMs)
+  {
+    buzzerOn = false;
+    digitalWrite(BUZZER_PIN, LOW);
+  }
+}
+
+void handleBeepMessage(OSCMessage &msg, int /*addrOffset*/)
+{
+  if (msg.size() < 1)
+  {
+    return;
+  }
+
+  float durationMs;
+  if (msg.isInt(0))
+  {
+    durationMs = msg.getInt(0);
+  }
+  else if (msg.isFloat(0))
+  {
+    durationMs = msg.getFloat(0);
+  }
+  else
+  {
+    return;
+  }
+  beep(durationMs > 0.0f ? (uint32_t)durationMs : 0);
+}
+
 void feedHeartbeat()
 {
   lastHeartbeatMs = millis();
   if (heartbeatLost)
   {
     heartbeatLost = false;
-    Serial.println("Heartbeat OK.");
+    softStartBeginMs = lastHeartbeatMs;
+    Serial.println("Heartbeat OK - soft start.");
   }
 }
 
@@ -118,7 +179,19 @@ void handleDriveMessage(OSCMessage &msg, int /*addrOffset*/)
   }
 
   feedHeartbeat();
-  applyDrive(msg.getFloat(0), msg.getFloat(1));
+  targetThrottle = msg.getFloat(0);
+  targetSteering = msg.getFloat(1);
+}
+
+void updateMotors()
+{
+  if (heartbeatLost)
+  {
+    return;
+  }
+  uint32_t elapsed = millis() - softStartBeginMs;
+  float scale = elapsed >= SOFT_START_MS ? 1.0f : (float)elapsed / SOFT_START_MS;
+  applyDrive(targetThrottle * scale, targetSteering * scale);
 }
 
 void checkHeartbeat()
@@ -126,7 +199,10 @@ void checkHeartbeat()
   if (!heartbeatLost && millis() - lastHeartbeatMs > HEARTBEAT_TIMEOUT_MS)
   {
     heartbeatLost = true;
+    targetThrottle = 0.0f;
+    targetSteering = 0.0f;
     stopMotors();
+    beep(HEARTBEAT_LOST_BEEP_MS);
     Serial.println("Heartbeat lost - motors stopped.");
   }
 }
@@ -255,7 +331,10 @@ void setupOTA()
 {
   ArduinoOTA.setHostname(HOSTNAME);
   // The upload blocks loop(), so the heartbeat check can't stop the motors.
-  ArduinoOTA.onStart(stopMotors);
+  ArduinoOTA.onStart([]()
+                     {
+    stopMotors();
+    beep(0); });
   ArduinoOTA.begin();
 }
 
@@ -270,17 +349,20 @@ void setupMDNS()
 
 void setup()
 {
+  // Drive the motor pins low first thing: until then they float, which can
+  // make the motor driver twitch during boot.
+  setupMotors();
+
   Serial.begin(115200);
   delay(1000); // let the USB-serial bridge / monitor catch up before we print
   Serial.println("\nBooting...");
 
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
   xTaskCreate(ledStatusTask, "ledStatus", 2048, nullptr, 1, nullptr);
   pinMode(PIN_WIFI_RESET_BTN, INPUT_PULLUP);
-
-  Serial.println("Setting up motors...");
-  setupMotors();
 
   Serial.println("Starting WiFiManager (autoConnect)...");
   setupWiFi();
@@ -318,9 +400,12 @@ void loop()
     {
       msg.route(OSC_DRIVE_ADDRESS, handleDriveMessage);
       msg.route(OSC_HEARTBEAT_ADDRESS, handleHeartbeatMessage);
+      msg.route(OSC_BEEP_ADDRESS, handleBeepMessage);
     }
   }
 
   checkHeartbeat();
+  updateMotors();
+  updateBuzzer();
   checkWifiResetButton();
 }
