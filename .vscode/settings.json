@@ -1,0 +1,7 @@
+{
+  // Code Runner (the "play" button): ignore the scripts' "#!/usr/bin/env python3"
+  // line, which only works on Linux/macOS, and run in the terminal so Ctrl+C,
+  // keyboard input and the live status line work.
+  "code-runner.respectShebang": false,
+  "code-runner.runInTerminal": true
+}

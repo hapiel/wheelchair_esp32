@@ -1,4 +1,4 @@
-# ESP32 OSC-Controlled Wheelchair — Project Plan
+# Wheelchair — Hardware
 
 ## Hardware
 - **MCU**: ESP32 DevKit V1
@@ -9,6 +9,8 @@
 
 ## Wiring
 Each BTS7960 gets PWM on RPWM for one direction and LPWM for the other; the inactive input is held at 0.
+The right motor is wired the other way round (positive output = backwards); `RIGHT_MOTOR_REVERSED` in
+`src/receiver/drive.cpp` corrects that in firmware.
 
 | ESP32 Pin | BTS7960 | Pin | Function |
 |---|---|---|---|
@@ -19,55 +21,21 @@ Each BTS7960 gets PWM on RPWM for one direction and LPWM for the other; the inac
 | — | Both | R_EN / L_EN | E-stop circuit |
 | — | Both | R_IS / L_IS | Not used |
 | GPIO2 | — | — | Onboard status LED |
+| GPIO15 | — | — | Active buzzer (HIGH = on) |
+| GPIO0 | — | — | BOOT button: hold 1 s = show/maintenance mode |
+| GPIO21 | TCA9548A | SDA | I2C to the wheel encoders |
+| GPIO22 | TCA9548A | SCL | |
+
+## Wheel encoders
+2x AS5600 (magnetic, 12-bit absolute angle) behind a TCA9548A I2C multiplexer (0x70): channel 0 = left wheel,
+channel 1 = right wheel. Each encoder is geared to turn 2x per wheel turn. Wheels 0.285 m, 0.537 m apart (chair fully unfolded).
+These values are settings on the chair (`SET wheel_d ...`), see `motion_plan.md`.
 
 PWM: 5 kHz, 10-bit (`ledc` channels 0–3).
 
-## Software (PlatformIO, Arduino framework)
+## Dongle
+LilyGO T-Dongle-S3 (ESP32-S3, 0.96" ST7735 80x160 display), plugged into the laptop's USB.
+Display: SPI MOSI 3, SCLK 5, CS 4, DC 2, RST 1, backlight GPIO38 (active low). Button: GPIO0.
 
-### WiFi
-- `WiFiManager` tries the saved network for 5 s. If that fails, it opens an AP with a captive config portal.
-- AP: **SSID `esp32car`, password `esp32car`**
-- After new credentials are saved in the portal, the ESP32 reboots once, so the main web page gets port 80.
-- mDNS hostname: `wheelchair.local`
-- Status LED (GPIO2): on = connected to saved network, blinking = AP/config portal, off = no connection.
-- Hold BOOT for 3 s while running: clears saved WiFi and reboots into the config portal.
-- WiFi modem sleep is disabled, so incoming packets aren't delayed.
-
-### Web page (`http://wheelchair.local/`)
-- Link to `/update` (ElegantOTA firmware upload)
-- "Forget WiFi" button: clears saved credentials and reboots into the config portal
-
-### OTA
-- Web upload at `/update`
-- From PlatformIO: `pio run -e ota -t upload` (ArduinoOTA, no password)
-- USB: `pio run -e esp32dev -t upload`
-
-### OSC control
-- UDP port `8000`
-- `/car/drive <float throttle -1..1> <float steering -1..1>`
-- Mixed in software: `left = throttle + steering`, `right = throttle - steering`, each clamped to -1..1
-- `/car/heartbeat` (no arguments): send every 50 ms. `/car/drive` also counts as a heartbeat.
-- **Failsafe**: if nothing arrives for 250 ms (`HEARTBEAT_TIMEOUT_MS`), the motors stop. They stay stopped until the next `/car/drive`; a heartbeat alone doesn't restart them.
-- Motors also stop when an ArduinoOTA upload starts.
-
-## Libraries
-```ini
-platform = espressif32@6.9.0
-lib_deps =
-    tzapu/WiFiManager @ ^2.0.17
-    esp32async/ESPAsyncWebServer @ ^3.7.3
-    esp32async/AsyncTCP @ ^3.3.2
-    ayushsharma82/ElegantOTA @ ^3.1.6
-    cnmat/OSC @ ^1.0.0
-```
-Use the `esp32async` forks of ESPAsyncWebServer/AsyncTCP; ElegantOTA 3.x doesn't compile with the others.
-
-## Testing
-1. **Serial bring-up**: `pio run -e esp32dev -t upload -t monitor`. Check that the boot log shows WiFi connecting (or the AP coming up) and the IP, with no reboot loop.
-2. **Network**: `ping wheelchair.local`, then open `http://wheelchair.local/`.
-3. **OSC, motors unpowered**: send `/car/drive` to `wheelchair.local:8000` and check the received values (temporary serial print in `handleDriveMessage()`).
-4. **Motors, wheels off the ground**: check `throttle=±1, steering=0` and `throttle=0, steering=±1` each drive the correct wheel in the correct direction.
-5. **Heartbeat**: while driving, stop the sender (or turn off the laptop's WiFi). The motors should stop and the serial log should show `Heartbeat lost - motors stopped.`
-6. **E-stop**: with OSC commands still arriving, press the e-stop and confirm both motors stop.
-7. **WiFi reset**: hold BOOT for 3 s. The LED should start blinking and the `esp32car` AP should appear.
-8. **OTA**: confirm both `pio run -e ota -t upload` and the `/update` page work.
+## Software
+See `CLAUDE.md` for the project layout, protocol, safety rules, pairing and testing.
